@@ -160,6 +160,21 @@ def _parse_args() -> argparse.Namespace:
         help="Overwrite existing task directories",
     )
     parser.add_argument(
+        "--exclude-kb",
+        action="store_true",
+        help="Ablation: do not give the agent the <db>_kb.jsonl knowledge base file",
+    )
+    parser.add_argument(
+        "--exclude-column-meanings",
+        action="store_true",
+        help="Ablation: do not give the agent the <db>_column_meaning_base.json file",
+    )
+    parser.add_argument(
+        "--exclude-schema",
+        action="store_true",
+        help="Ablation: do not give the agent the <db>_schema.txt file",
+    )
+    parser.add_argument(
         "--list",
         action="store_true",
         dest="list_tasks",
@@ -193,6 +208,9 @@ def main() -> None:
         eval_src_dir=args.eval_src_dir.resolve(),
         db_dump_root=args.db_dump_root.resolve(),
         agent_image=args.agent_image,
+        exclude_kb=args.exclude_kb,
+        exclude_column_meanings=args.exclude_column_meanings,
+        exclude_schema=args.exclude_schema,
     )
 
     all_source_ids = adapter.get_all_source_ids()

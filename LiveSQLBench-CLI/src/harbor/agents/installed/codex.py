@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shlex
@@ -32,12 +33,17 @@ class Codex(BaseInstalledAgent):
     def __init__(
         self,
         reasoning_effort: str | None = "high",
+        use_host_auth: bool = False,
+        host_auth_path: str = "~/.codex/auth.json",
         *args,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._version = kwargs.get("version", None)
         self._reasoning_effort = reasoning_effort
+        # Reuse the host's Codex login (e.g. ChatGPT plan) instead of OPENAI_API_KEY
+        self._use_host_auth = use_host_auth
+        self._host_auth_path = host_auth_path
 
     @staticmethod
     def name() -> str:
@@ -513,9 +519,17 @@ class Codex(BaseInstalledAgent):
         model = self.model_name.split("/")[-1]
 
         env = {
-            "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", ""),
             "CODEX_HOME": (EnvironmentPaths.agent_dir).as_posix(),
         }
+
+        if self._use_host_auth:
+            host_auth = Path(self._host_auth_path).expanduser()
+            if not host_auth.is_file():
+                raise ValueError(f"use_host_auth is set but {host_auth} does not exist")
+            # Passed via env (never written to command.txt) and base64-encoded to survive quoting
+            env["CODEX_HOST_AUTH_B64"] = base64.b64encode(host_auth.read_bytes()).decode()
+        else:
+            env["OPENAI_API_KEY"] = os.environ.get("OPENAI_API_KEY", "")
 
         if openai_base_url := os.environ.get("OPENAI_BASE_URL"):
             env["OPENAI_BASE_URL"] = openai_base_url
@@ -526,7 +540,15 @@ class Codex(BaseInstalledAgent):
             f"-c model_reasoning_effort={reasoning_effort} " if reasoning_effort else ""
         )
 
-        setup_command = """
+        if self._use_host_auth:
+            setup_command = """
+mkdir -p /tmp/codex-secrets
+printf '%s' "$CODEX_HOST_AUTH_B64" | base64 -d >/tmp/codex-secrets/auth.json
+chmod 600 /tmp/codex-secrets/auth.json
+ln -sf /tmp/codex-secrets/auth.json "$CODEX_HOME/auth.json"
+                """
+        else:
+            setup_command = """
 mkdir -p /tmp/codex-secrets
 cat >/tmp/codex-secrets/auth.json <<EOF
 {

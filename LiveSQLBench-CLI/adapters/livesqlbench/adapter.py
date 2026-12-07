@@ -25,12 +25,18 @@ class LiveSQLBenchAdapter:
         eval_src_dir: Path | None = None,
         db_dump_root: Path | None = None,
         agent_image: str = "livesqlbench-main-openhands:latest",
+        exclude_kb: bool = False,
+        exclude_column_meanings: bool = False,
+        exclude_schema: bool = False,
     ) -> None:
         self.task_dir = Path(task_dir)
         self.data_root = Path(data_root)
         self.template_dir = Path(template_dir) if template_dir else TEMPLATE_DIR
         self.task_dir.mkdir(parents=True, exist_ok=True)
         self.agent_image = agent_image
+        self.exclude_kb = exclude_kb
+        self.exclude_column_meanings = exclude_column_meanings
+        self.exclude_schema = exclude_schema
 
         if not self.data_root.exists():
             raise FileNotFoundError(f"data_root not found: {self.data_root}")
@@ -399,6 +405,12 @@ class LiveSQLBenchAdapter:
             shutil.rmtree(destination)
         shutil.copytree(source, destination)
 
+        # Ablations: remove context files the agent should not see
+        for filename in self._excluded_asset_names(selected_database):
+            excluded = destination / filename
+            if excluded.exists():
+                excluded.unlink()
+
         db_name_marker = destination / "db_name.txt"
         db_name_marker.write_text(f"{selected_database}\n", encoding="utf-8")
 
@@ -419,15 +431,34 @@ class LiveSQLBenchAdapter:
             "user_query": user_query,
         }
 
+    def _excluded_asset_names(self, selected_database: str) -> list[str]:
+        names = []
+        if self.exclude_kb:
+            names.append(f"{selected_database}_kb.jsonl")
+        if self.exclude_column_meanings:
+            names.append(f"{selected_database}_column_meaning_base.json")
+        if self.exclude_schema:
+            names.append(f"{selected_database}_schema.txt")
+        return names
+
     def _render_document_template(self, template_text: str, record: dict[str, Any]) -> str:
         context = self._document_template_context(record)
         try:
-            return template_text.format(**context)
+            rendered = template_text.format(**context)
         except KeyError as exc:
             missing_key = exc.args[0]
             raise ValueError(
                 f"Missing placeholder value '{missing_key}' while rendering document template"
             ) from exc
+
+        # Drop lines that point the agent at excluded files
+        excluded = self._excluded_asset_names(str(record.get("selected_database", "")))
+        if excluded:
+            rendered = "".join(
+                line for line in rendered.splitlines(keepends=True)
+                if not any(name in line for name in excluded)
+            )
+        return rendered
 
     def _copy_documents(self, output_dir: Path, record: dict[str, Any]) -> None:
         template_documents_dir = self.template_dir / "documents"

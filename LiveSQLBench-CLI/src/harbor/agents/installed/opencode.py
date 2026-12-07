@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shlex
@@ -39,6 +40,23 @@ class OpenCode(BaseInstalledAgent):
     SUPPORTS_ATIF: bool = True
 
     _OUTPUT_FILENAME = "opencode.txt"
+
+    def __init__(
+        self,
+        use_host_auth: bool = False,
+        host_auth_path: str = "~/.local/share/opencode/auth.json",
+        max_steps: int | None = None,
+        *args,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        # Reuse the host's `opencode auth login` credentials (e.g. ChatGPT Plus/Pro
+        # OAuth) instead of provider API keys.
+        self._use_host_auth = use_host_auth
+        self._host_auth_path = host_auth_path
+        # Cap on agentic iterations (LLM turns); once reached OpenCode forces a
+        # final text-only reply with tools disabled.
+        self._max_steps = int(max_steps) if max_steps else None
 
     @staticmethod
     def name() -> str:
@@ -361,14 +379,47 @@ class OpenCode(BaseInstalledAgent):
                 "should be supported, please contact the maintainers."
             )
 
-        for key in keys:
-            if key in os.environ:
-                env[key] = os.environ[key]
+        if self._use_host_auth:
+            host_auth = Path(self._host_auth_path).expanduser()
+            if not host_auth.is_file():
+                raise ValueError(
+                    f"use_host_auth is set but {host_auth} does not exist; "
+                    "run `opencode auth login` on the host first"
+                )
+            # Passed via env (never written to command.txt) and base64-encoded to
+            # survive quoting. API keys are intentionally not forwarded so the
+            # OAuth credentials are used.
+            env["OPENCODE_HOST_AUTH_B64"] = base64.b64encode(
+                host_auth.read_bytes()
+            ).decode()
+        else:
+            for key in keys:
+                if key in os.environ:
+                    env[key] = os.environ[key]
 
         # Enable fake VCS for OpenCode
         env["OPENCODE_FAKE_VCS"] = "git"
 
+        if self._max_steps:
+            # Merged on top of /app/opencode.json by OpenCode
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+                {"agent": {"build": {"steps": self._max_steps}}}
+            )
+
         commands: list[ExecInput] = []
+
+        if self._use_host_auth:
+            commands.append(
+                ExecInput(
+                    command=(
+                        'mkdir -p "$HOME/.local/share/opencode" && '
+                        'printf \'%s\' "$OPENCODE_HOST_AUTH_B64" | base64 -d '
+                        '> "$HOME/.local/share/opencode/auth.json" && '
+                        'chmod 600 "$HOME/.local/share/opencode/auth.json"'
+                    ),
+                    env=env,
+                )
+            )
 
         skills_command = self._build_register_skills_command()
         if skills_command:
@@ -381,7 +432,7 @@ class OpenCode(BaseInstalledAgent):
         commands.append(
             ExecInput(
                 command=(
-                    ". ~/.nvm/nvm.sh; "
+                    "[ -s ~/.nvm/nvm.sh ] && . ~/.nvm/nvm.sh; "
                     f"opencode --model={self.model_name} run --format=json -- {escaped_instruction} "
                     f"2>&1 </dev/null | stdbuf -oL tee /logs/agent/opencode.txt"
                 ),

@@ -14,8 +14,23 @@ CONFIG_PATH="/app/opencode.json"
 
 echo "Writing OpenCode config to $CONFIG_PATH"
 
+# Declares models newer than this OpenCode build's catalog (e.g. gpt-6.2-sol)
 cat > "$CONFIG_PATH" <<'EOF'
-# Your opencode configuration
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "openai": {
+      "models": {
+        "gpt-6.2-sol": {
+          "name": "GPT-6.2 Sol",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": { "context": 400000, "output": 128000 }
+        }
+      }
+    }
+  }
+}
 EOF
 
 echo "OpenCode configuration written."
