@@ -199,6 +199,19 @@ def _parse_args() -> argparse.Namespace:
         help="Where ao_bench keeps each database's instance state (default: data/ao_instances)",
     )
     parser.add_argument(
+        "--aws-context",
+        action="store_true",
+        help="Give the agent this database's AWS Context graph over MCP. Implies "
+        "--isolate-agent (see docs/aws-context.md)",
+    )
+    parser.add_argument(
+        "--aws-context-dir",
+        type=Path,
+        default=HARBOR_ROOT / "data" / "aws_context",
+        help="Where aws_context/create_access.sh keeps each database's gateway.env "
+        "(default: data/aws_context)",
+    )
+    parser.add_argument(
         "--databases",
         nargs="*",
         default=None,
@@ -245,6 +258,8 @@ def main() -> None:
         isolate_agent=args.isolate_agent,
         auto_ontology=args.auto_ontology,
         ao_instances_dir=args.ao_instances_dir,
+        aws_context=args.aws_context,
+        aws_context_dir=args.aws_context_dir,
     )
 
     all_source_ids = adapter.get_all_source_ids()

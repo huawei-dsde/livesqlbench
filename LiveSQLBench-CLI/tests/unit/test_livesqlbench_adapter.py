@@ -54,7 +54,11 @@ def layout(tmp_path: Path) -> dict[str, Path]:
     instances = tmp_path / "ao_instances"
     (instances / DB).mkdir(parents=True)
     (instances / DB / "gateway.env").write_text("AO_API_TOKEN=secret\n")
+    contexts = tmp_path / "aws_context"
+    (contexts / DB).mkdir(parents=True)
+    (contexts / DB / "gateway.env").write_text("AWS_SECRET_ACCESS_KEY=secret\n")
     return {
+        "contexts": contexts,
         "data_root": data_root,
         "data_jsonl": data_jsonl,
         "eval_src": eval_src,
@@ -73,6 +77,7 @@ def generate(layout: dict[str, Path], **flags: object) -> Path:
         db_dump_root=layout["dumps"],
         agent_image="agent:latest",
         ao_instances_dir=layout["instances"],
+        aws_context_dir=layout["contexts"],
         **flags,
     )
     return layout["out"] / adapter.generate_task_by_source_id("toy_1")
@@ -233,6 +238,42 @@ def test_auto_ontology_requires_a_built_instance(layout: dict[str, Path]) -> Non
     (layout["instances"] / DB / "gateway.env").unlink()
     with pytest.raises(FileNotFoundError, match="build the Auto-Ontology instance"):
         generate(layout, auto_ontology=True)
+
+
+def test_aws_context_adds_only_the_gateway(layout: dict[str, Path]) -> None:
+    baseline = generate(layout, isolate_agent=True)
+    base = compose_of(baseline)
+    assert "AWS" not in (baseline / "instruction.md").read_text()
+
+    layout["out"] = layout["out"].with_name("out_aws")
+    task = generate(layout, aws_context=True)
+    mcp = tomllib.loads((task / "task.toml").read_text())["environment"]["mcp_servers"]
+    assert mcp == [
+        {
+            "name": "aws-context",
+            "transport": "streamable-http",
+            "url": "http://aws-mcp:8000/mcp",
+        }
+    ]
+    assert f"`{DB}_public_<table>`" in (task / "instruction.md").read_text()
+
+    aws = compose_of(task)
+    # Only the gateway gets the AWS key.
+    assert [name for name, svc in aws["services"].items() if "env_file" in svc] == ["aws-mcp"]
+    gateway = aws["services"].pop("aws-mcp")
+    assert gateway["env_file"] == [str(layout["contexts"] / DB / "gateway.env")]
+    assert gateway["networks"] == ["task", "egress"]
+    del aws["services"]["main"]["depends_on"]["aws-mcp"]
+    for key in ("NO_PROXY", "no_proxy"):
+        env = aws["services"]["main"]["environment"]
+        env[key] = env[key].removesuffix(",aws-mcp")
+    assert base == aws
+
+
+def test_aws_context_requires_a_key(layout: dict[str, Path]) -> None:
+    (layout["contexts"] / DB / "gateway.env").unlink()
+    with pytest.raises(FileNotFoundError, match="create_access.sh"):
+        generate(layout, aws_context=True)
 
 
 def test_meaning_text_flattens_json_fields() -> None:

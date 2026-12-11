@@ -19,6 +19,10 @@ EGRESS_PROXY_IMAGE = "lsb-egress-proxy:latest"
 EGRESS_PROXY_URL = "http://egress-proxy:3128"
 AO_MCP_URL = "http://ao-mcp:8000/mcp"
 
+# Image built from aws_context/gateway (see docs/aws-context.md).
+AWS_GATEWAY_IMAGE = "lsb-aws-context-gateway:latest"
+AWS_MCP_URL = "http://aws-mcp:8000/mcp"
+
 # Codex's system-wide config, mounted into main in every task so that all runs, with
 # or without Auto-Ontology, are under the same rules. These features run on OpenAI's
 # servers, over hosts the egress proxy has to allow, so only Codex can turn them off:
@@ -68,6 +72,8 @@ class LiveSQLBenchAdapter:
         isolate_agent: bool = False,
         auto_ontology: bool = False,
         ao_instances_dir: Path | None = None,
+        aws_context: bool = False,
+        aws_context_dir: Path | None = None,
     ) -> None:
         self.task_dir = Path(task_dir)
         self.data_root = Path(data_root)
@@ -79,7 +85,11 @@ class LiveSQLBenchAdapter:
         self.exclude_schema = exclude_schema
         self.column_comment = column_comment
         self.auto_ontology = auto_ontology
-        self.isolate_agent = isolate_agent or auto_ontology
+        self.aws_context = aws_context
+        self.aws_context_dir = Path(aws_context_dir).resolve() if aws_context_dir else None
+        if self.aws_context and self.aws_context_dir is None:
+            raise ValueError("aws_context requires aws_context_dir")
+        self.isolate_agent = isolate_agent or auto_ontology or aws_context
         self.ao_instances_dir = Path(ao_instances_dir).resolve() if ao_instances_dir else None
         if self.auto_ontology and self.ao_instances_dir is None:
             raise ValueError("auto_ontology requires ao_instances_dir")
@@ -298,6 +308,8 @@ class LiveSQLBenchAdapter:
             self._isolate_main(compose)
         if self.auto_ontology:
             self._add_auto_ontology_gateway(compose, selected_database)
+        if self.aws_context:
+            self._add_aws_context_gateway(compose, selected_database)
 
         docker_compose_path.write_text(
             yaml.safe_dump(compose, sort_keys=False), encoding="utf-8"
@@ -377,6 +389,33 @@ class LiveSQLBenchAdapter:
             "networks": ["task", "ao"],
         }
         compose["networks"]["ao"] = {"external": True, "name": f"ao-{selected_database}"}
+
+    def _add_aws_context_gateway(
+        self, compose: dict[str, Any], selected_database: str
+    ) -> None:
+        """Give an isolated main one extra endpoint: this database's AWS Context.
+
+        The gateway holds the AWS key and fixes the Agent Context, so main gets
+        neither AWS credentials nor another database's graph.
+        """
+        assert self.aws_context_dir is not None
+        env_file = self.aws_context_dir / selected_database / "gateway.env"
+        if not env_file.is_file():
+            raise FileNotFoundError(
+                f"{env_file} not found: create the gateway's AWS key first "
+                f"(aws_context/create_access.sh {selected_database} <agent-context-id>)"
+            )
+        services = compose["services"]
+        main = services["main"]
+        for key in ("NO_PROXY", "no_proxy"):
+            main["environment"][key] += ",aws-mcp"
+        main["depends_on"]["aws-mcp"] = {"condition": "service_healthy"}
+        services["aws-mcp"] = {
+            "image": AWS_GATEWAY_IMAGE,
+            "pull_policy": "never",
+            "env_file": [str(env_file)],
+            "networks": ["task", "egress"],
+        }
 
     def _build_instruction(self, record: dict[str, Any]) -> str:
         source_id = str(record.get("instance_id", "unknown"))
@@ -458,6 +497,13 @@ class LiveSQLBenchAdapter:
                 'name = "auto-ontology"\n'
                 'transport = "streamable-http"\n'
                 f'url = "{AO_MCP_URL}"\n'
+            )
+        if self.aws_context:
+            content += (
+                "\n[[environment.mcp_servers]]\n"
+                'name = "aws-context"\n'
+                'transport = "streamable-http"\n'
+                f'url = "{AWS_MCP_URL}"\n'
             )
         (output_dir / "task.toml").write_text(content, encoding="utf-8")
 
@@ -590,6 +636,21 @@ class LiveSQLBenchAdapter:
             f"{tools}\n\n"
         )
 
+    def _aws_context_section(self, db_name: str) -> str:
+        if not self.aws_context:
+            return ""
+        return (
+            "## Database context (MCP)\n\n"
+            "An MCP server named `aws-context` is connected. It serves a graph of "
+            f"the tables and columns in `{db_name}`, with what each column means. "
+            "Its tools:\n\n"
+            "- `context___SearchAgentContext`: find tables and columns by name or meaning\n"
+            "- `context___TraverseAgentContext`: follow links from a search result's `nodeId`\n\n"
+            f"The graph names tables `{db_name}_public_<table>` and writes every table and "
+            "column name in lower case. The database has no such prefix, and some of its "
+            "names are mixed case, so check the exact name with `psql` before using it.\n\n"
+        )
+
     def _document_template_context(self, record: dict[str, Any]) -> dict[str, str]:
         instance_id = str(record.get("instance_id", ""))
         db_name = str(record.get("selected_database", ""))
@@ -601,6 +662,7 @@ class LiveSQLBenchAdapter:
             "exact_db_name": db_name,
             "user_query": user_query,
             "auto_ontology_section": self._auto_ontology_section(db_name),
+            "aws_context_section": self._aws_context_section(db_name),
         }
 
     def _excluded_asset_names(self, selected_database: str) -> list[str]:

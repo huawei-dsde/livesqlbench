@@ -153,4 +153,4 @@ FLAGS=(--isolate-agent --exclude-schema --exclude-column-meanings)
   `docker compose -p <project> -f <task>/environment/docker-compose.yaml exec -T main bash -s < ao_bench/isolation_check.sh`
   (`bash -s -- baseline` for a baseline task).
 * The comment SQL was checked against all 18 schemas. Every column was
-  commented.
+  commented, and the text matched `aws_context/export_schema.py` exactly.
