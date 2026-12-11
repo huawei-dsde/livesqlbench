@@ -1,0 +1,114 @@
+# One Auto-Ontology instance for one LiveSQLBench database.
+#
+# Driven by `python -m ao_bench`, which runs it as compose project ao-<db> with
+# its own store volume and its own network (ao-<db>), so no two databases ever
+# share a store. The task-side MCP gateway joins ao-<db>; the agent never does.
+#
+# The ingestion service (which ingests and compiles) is in the `compile`
+# profile: it runs while an instance is built and is absent while it serves, so
+# a served instance never changes under the benchmark.
+
+x-ao-env: &ao-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: auto_ontology
+  POSTGRES_PASSWORD: ${AO_POSTGRES_PASSWORD:?}
+  POSTGRES_DATABASE: auto_ontology
+  CONNECTION_STRINGS: postgresql://root:123123@source-db:5432/${LSB_DB:?}
+  INGESTION_SERVICE_URL: http://ingestion-service:3002
+  PYTHON_API_URL: http://auto-ontology:3001
+  APP_URL: http://localhost:${AO_HOST_PORT:?}
+  AUTH_SECRET: ${AO_AUTH_SECRET:?}
+  AUTO_ONTOLOGY_ADMIN_EMAIL: ${AO_ADMIN_EMAIL:?}
+  AUTO_ONTOLOGY_ADMIN_PASSWORD: ${AO_ADMIN_PASSWORD:?}
+  DEFAULT_MODELS_API_KEY: ${OPENROUTER_API_KEY:?}
+  REASONING_API_KEY: ${OPENROUTER_API_KEY:?}
+  NON_REASONING_API_KEY: ${OPENROUTER_API_KEY:?}
+  EMBED_API_KEY: ${NVIDIA_API_KEY:?}
+  RERANK_API_KEY: ${NVIDIA_API_KEY:?}
+
+services:
+  # The benchmark database with its column meanings loaded as comments. The
+  # image's entrypoint clones <db>_template to <db>, then runs preprocess.sql
+  # from the mounted directory, which ao_bench fills with the comment SQL.
+  source-db:
+    image: livesqlbench-db-${LSB_DB:?}:latest
+    pull_policy: never
+    volumes:
+      - ${AO_SOURCE_INIT_DIR:?}:/docker-entrypoint-initdb.d/db_assets:ro
+
+  postgres:
+    image: ${AO_PGVECTOR_IMAGE:?}
+    environment:
+      POSTGRES_USER: auto_ontology
+      POSTGRES_PASSWORD: ${AO_POSTGRES_PASSWORD:?}
+      POSTGRES_DB: auto_ontology
+    volumes:
+      - ao_store:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auto_ontology -d auto_ontology"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  auto-ontology-migrate:
+    image: ${AO_IMAGE:?}
+    command: ["migrate"]
+    restart: "no"
+    env_file: [models.env]
+    environment: *ao-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend-migrate:
+    image: ${AO_FRONTEND_IMAGE:?}
+    working_dir: /app/migrate
+    command: ["sh", "prisma/migrate.sh"]
+    restart: "no"
+    env_file: [models.env]
+    environment: *ao-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  auto-ontology:
+    image: ${AO_IMAGE:?}
+    env_file: [models.env]
+    environment: *ao-env
+    depends_on:
+      auto-ontology-migrate:
+        condition: service_completed_successfully
+      source-db:
+        condition: service_healthy
+
+  auto-ontology-frontend:
+    image: ${AO_FRONTEND_IMAGE:?}
+    ports:
+      - "127.0.0.1:${AO_HOST_PORT:?}:3000"
+    env_file: [models.env]
+    environment: *ao-env
+    depends_on:
+      auto-ontology:
+        condition: service_healthy
+      frontend-migrate:
+        condition: service_completed_successfully
+
+  ingestion-service:
+    image: ${AO_IMAGE:?}
+    command: ["ingestion_service"]
+    profiles: [compile]
+    env_file: [models.env]
+    environment: *ao-env
+    depends_on:
+      auto-ontology-migrate:
+        condition: service_completed_successfully
+      source-db:
+        condition: service_healthy
+
+volumes:
+  ao_store:
+
+networks:
+  default:
+    name: ao-${LSB_DB:?}

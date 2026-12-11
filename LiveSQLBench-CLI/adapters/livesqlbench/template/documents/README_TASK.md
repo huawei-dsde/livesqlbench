@@ -11,7 +11,7 @@ You are given:
 - `db_assets/{db_name}_kb.jsonl`: the knowledge base related to the database
 - `db_assets/{db_name}_schema.txt`: database schema + sample rows
 
-## Goal
+{auto_ontology_section}## Goal
 Produce executable and correct SQL that solves the user's query.
 
 You may use bash commands, file operations, and python code to help you understand the user query and explore the database. Finally you should write the answer SQL in `pred.json` as described below.

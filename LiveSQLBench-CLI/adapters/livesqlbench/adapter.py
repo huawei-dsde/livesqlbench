@@ -7,7 +7,43 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from column_comments import build_comment_sql, load_meanings
+
 TEMPLATE_DIR = Path(__file__).parent / "template"
+
+# Images built by ao_bench (see docs/auto-ontology.md).
+AO_GATEWAY_IMAGE = "lsb-ao-mcp-gateway:latest"
+EGRESS_PROXY_IMAGE = "lsb-egress-proxy:latest"
+EGRESS_PROXY_URL = "http://egress-proxy:3128"
+AO_MCP_URL = "http://ao-mcp:8000/mcp"
+
+# Codex's system-wide config, mounted into main in every task so that all runs, with
+# or without Auto-Ontology, are under the same rules. These features run on OpenAI's
+# servers, over hosts the egress proxy has to allow, so only Codex can turn them off:
+# hosted web search, and the apps and plugins of the signed-in ChatGPT account.
+# Agents other than Codex ignore the file.
+CODEX_CONFIG = """\
+web_search = "disabled"
+
+[features]
+apps = false
+plugins = false
+remote_plugin = false
+browser_use = false
+computer_use = false
+image_generation = false
+"""
+AO_TOOLS = (
+    "search_terms",
+    "get_term",
+    "get_term_columns",
+    "get_term_sql_attributes",
+    "get_sql_attribute",
+    "describe_table",
+    "check_answerable",
+)
 
 
 class LiveSQLBenchAdapter:
@@ -28,6 +64,10 @@ class LiveSQLBenchAdapter:
         exclude_kb: bool = False,
         exclude_column_meanings: bool = False,
         exclude_schema: bool = False,
+        column_comment: bool = False,
+        isolate_agent: bool = False,
+        auto_ontology: bool = False,
+        ao_instances_dir: Path | None = None,
     ) -> None:
         self.task_dir = Path(task_dir)
         self.data_root = Path(data_root)
@@ -37,6 +77,12 @@ class LiveSQLBenchAdapter:
         self.exclude_kb = exclude_kb
         self.exclude_column_meanings = exclude_column_meanings
         self.exclude_schema = exclude_schema
+        self.column_comment = column_comment
+        self.auto_ontology = auto_ontology
+        self.isolate_agent = isolate_agent or auto_ontology
+        self.ao_instances_dir = Path(ao_instances_dir).resolve() if ao_instances_dir else None
+        if self.auto_ontology and self.ao_instances_dir is None:
+            raise ValueError("auto_ontology requires ao_instances_dir")
 
         if not self.data_root.exists():
             raise FileNotFoundError(f"data_root not found: {self.data_root}")
@@ -195,6 +241,7 @@ class LiveSQLBenchAdapter:
         self._write_task_payload(output_dir, record)
         self._copy_eval_src(output_dir)
         self._copy_db_assets(output_dir, record)
+        self._write_db_init(output_dir, record)
         self._copy_documents(output_dir, record)
         return output_dir
 
@@ -217,7 +264,7 @@ class LiveSQLBenchAdapter:
             dockerfile_db.unlink()
 
     def _configure_docker_compose(self, output_dir: Path, record: dict[str, Any]) -> None:
-        """Configure docker-compose.yaml with the correct database image, main image name, and paths."""
+        """Set the images and Codex config, and add the wiring the flags ask for."""
         docker_compose_path = output_dir / "environment" / "docker-compose.yaml"
         if not docker_compose_path.exists():
             return
@@ -226,29 +273,110 @@ class LiveSQLBenchAdapter:
         if not selected_database:
             raise ValueError("selected_database is missing from task record")
 
-        # Read the template docker-compose.yaml
-        content = docker_compose_path.read_text(encoding="utf-8")
+        compose = yaml.safe_load(docker_compose_path.read_text(encoding="utf-8"))
+        services = compose["services"]
+        services["main"]["image"] = self.agent_image
+        services["postgresql"]["image"] = f"livesqlbench-db-{selected_database}:latest"
 
-        content = content.replace(
-            "image: livesqlbench-main-openhands:latest",
-            f"image: {self.agent_image}",
-            1,
+        if self.column_comment:
+            # Only the database container sees db_init/; /app/db_assets in main
+            # stays exactly as the exclude flags left it.
+            postgresql = services["postgresql"]
+            postgresql["volumes"].append("./db_init:/docker-entrypoint-initdb.d/db_init:ro")
+            postgresql.setdefault("environment", {})["PREPROCESS_SQL_FILE"] = (
+                "/docker-entrypoint-initdb.d/db_init/preprocess.sql"
+            )
+
+        codex_config = output_dir / "environment" / "codex" / "config.toml"
+        codex_config.parent.mkdir(parents=True, exist_ok=True)
+        codex_config.write_text(CODEX_CONFIG, encoding="utf-8")
+        services["main"].setdefault("volumes", []).append(
+            "./codex/config.toml:/etc/codex/config.toml:ro"
         )
-        # Replace the default database image with the actual database-specific image
-        # ${LSB_PG_IMAGE:-livesqlbench-postgresql:latest}
-        # becomes: livesqlbench-db-<database>:latest
-        db_image = f"livesqlbench-db-{selected_database}:latest"
-        content = content.replace(
-            "${LSB_PG_IMAGE:-livesqlbench-postgresql:latest}",
-            db_image
+
+        if self.isolate_agent:
+            self._isolate_main(compose)
+        if self.auto_ontology:
+            self._add_auto_ontology_gateway(compose, selected_database)
+
+        docker_compose_path.write_text(
+            yaml.safe_dump(compose, sort_keys=False), encoding="utf-8"
         )
 
-        # Keep db_assets mount as per-instance relative path:
-        # ${LSB_DB_ASSETS_PATH:-.}/db_assets -> environment/db_assets
-        # Actual files are prepared by _copy_db_assets() into each instance folder.
+    def _gateway_env_file(self, selected_database: str) -> Path:
+        assert self.ao_instances_dir is not None
+        env_file = self.ao_instances_dir / selected_database / "gateway.env"
+        if not env_file.is_file():
+            raise FileNotFoundError(
+                f"{env_file} not found: build the Auto-Ontology instance first "
+                f"(python -m ao_bench build {selected_database})"
+            )
+        return env_file
 
-        # Write back the updated content
-        docker_compose_path.write_text(content, encoding="utf-8")
+    @staticmethod
+    def _isolate_main(compose: dict[str, Any]) -> None:
+        """Leave main the task database and OpenAI, and nothing else.
+
+        main sits only on `task`, an internal network with no route out. From
+        there it can reach postgresql and egress-proxy, which forwards only to
+        OpenAI so Codex can run.
+        """
+        services = compose["services"]
+        no_proxy = "postgresql,localhost,127.0.0.1"
+        main = services["main"]
+        main.setdefault("environment", {}).update(
+            {
+                "HTTPS_PROXY": EGRESS_PROXY_URL,
+                "HTTP_PROXY": EGRESS_PROXY_URL,
+                "https_proxy": EGRESS_PROXY_URL,
+                "http_proxy": EGRESS_PROXY_URL,
+                "NO_PROXY": no_proxy,
+                "no_proxy": no_proxy,
+            }
+        )
+        main["networks"] = ["task"]
+        main["depends_on"] = {
+            "postgresql": {"condition": "service_healthy"},
+            "egress-proxy": {"condition": "service_healthy"},
+        }
+        services["postgresql"]["networks"] = ["task"]
+        services["egress-proxy"] = {
+            "image": EGRESS_PROXY_IMAGE,
+            "pull_policy": "never",
+            "networks": ["task", "egress"],
+        }
+        compose["networks"] = {
+            "task": {
+                "internal": True,
+                # An internal network still gives the Docker host an address on it,
+                # which leaves the host's own ports (ssh) reachable. Isolated mode
+                # removes that address.
+                "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
+            },
+            "egress": {},
+        }
+
+    def _add_auto_ontology_gateway(
+        self, compose: dict[str, Any], selected_database: str
+    ) -> None:
+        """Give an isolated main one extra endpoint: this database's MCP gateway.
+
+        The gateway is the only container on this database's Auto-Ontology
+        network, and it holds the API token, so main can reach neither the
+        Auto-Ontology API nor any other database's instance.
+        """
+        services = compose["services"]
+        main = services["main"]
+        for key in ("NO_PROXY", "no_proxy"):
+            main["environment"][key] += ",ao-mcp"
+        main["depends_on"]["ao-mcp"] = {"condition": "service_healthy"}
+        services["ao-mcp"] = {
+            "image": AO_GATEWAY_IMAGE,
+            "pull_policy": "never",
+            "env_file": [str(self._gateway_env_file(selected_database))],
+            "networks": ["task", "ao"],
+        }
+        compose["networks"]["ao"] = {"external": True, "name": f"ao-{selected_database}"}
 
     def _build_instruction(self, record: dict[str, Any]) -> str:
         source_id = str(record.get("instance_id", "unknown"))
@@ -324,6 +452,13 @@ class LiveSQLBenchAdapter:
             "memory_mb = 4096\n"
             "storage_mb = 20480\n"
         )
+        if self.auto_ontology:
+            content += (
+                "\n[[environment.mcp_servers]]\n"
+                'name = "auto-ontology"\n'
+                'transport = "streamable-http"\n'
+                f'url = "{AO_MCP_URL}"\n'
+            )
         (output_dir / "task.toml").write_text(content, encoding="utf-8")
 
     def _write_solution(self, output_dir: Path, record: dict[str, Any]) -> None:
@@ -419,6 +554,42 @@ class LiveSQLBenchAdapter:
         preprocess_sql_path.write_text(preprocess_sql_blob + "\n", encoding="utf-8")
 
 
+    def _write_db_init(self, output_dir: Path, record: dict[str, Any]) -> None:
+        """--column-comment: the database applies the meanings, then preprocess SQL.
+
+        Written outside db_assets because main mounts db_assets; the comment SQL
+        contains every column meaning, which --exclude-column-meanings must be
+        able to keep from the agent independently of this flag.
+        """
+        if not self.column_comment:
+            return
+        selected_database = str(record.get("selected_database", ""))
+        meanings_path = (
+            self.data_root / selected_database / f"{selected_database}_column_meaning_base.json"
+        )
+        comment_sql = build_comment_sql(load_meanings(meanings_path))
+        if not comment_sql:
+            raise ValueError(f"{meanings_path} has no column meanings")
+
+        destination = output_dir / "environment" / "db_init"
+        destination.mkdir(parents=True, exist_ok=True)
+        preprocess_sql = self._to_sql_blob(record.get("preprocess_sql", ""))
+        (destination / "preprocess.sql").write_text(
+            comment_sql + "\n" + preprocess_sql + "\n", encoding="utf-8"
+        )
+
+    def _auto_ontology_section(self, db_name: str) -> str:
+        if not self.auto_ontology:
+            return ""
+        tools = "\n".join(f"- `{name}`" for name in AO_TOOLS)
+        return (
+            "## Semantic layer (MCP)\n\n"
+            "An MCP server named `auto-ontology` is connected. It serves a semantic "
+            f"layer compiled over `{db_name}`: business glossary terms mapped to "
+            "columns, reviewed SQL expressions, and what each table means. Its tools:\n\n"
+            f"{tools}\n\n"
+        )
+
     def _document_template_context(self, record: dict[str, Any]) -> dict[str, str]:
         instance_id = str(record.get("instance_id", ""))
         db_name = str(record.get("selected_database", ""))
@@ -429,6 +600,7 @@ class LiveSQLBenchAdapter:
             "db_name": db_name,
             "exact_db_name": db_name,
             "user_query": user_query,
+            "auto_ontology_section": self._auto_ontology_section(db_name),
         }
 
     def _excluded_asset_names(self, selected_database: str) -> list[str]:

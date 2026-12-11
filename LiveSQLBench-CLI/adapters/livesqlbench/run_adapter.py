@@ -175,6 +175,36 @@ def _parse_args() -> argparse.Namespace:
         help="Ablation: do not give the agent the <db>_schema.txt file",
     )
     parser.add_argument(
+        "--column-comment",
+        action="store_true",
+        help="Load the column meanings into the task database as column comments. "
+        "Independent of --exclude-column-meanings, which only controls the file.",
+    )
+    parser.add_argument(
+        "--isolate-agent",
+        action="store_true",
+        help="Let the agent reach only the task database and OpenAI. Implied by "
+        "--auto-ontology; use it for a baseline run under the same restrictions",
+    )
+    parser.add_argument(
+        "--auto-ontology",
+        action="store_true",
+        help="Give the agent this database's Auto-Ontology MCP gateway. Implies "
+        "--isolate-agent (see docs/auto-ontology.md)",
+    )
+    parser.add_argument(
+        "--ao-instances-dir",
+        type=Path,
+        default=HARBOR_ROOT / "data" / "ao_instances",
+        help="Where ao_bench keeps each database's instance state (default: data/ao_instances)",
+    )
+    parser.add_argument(
+        "--databases",
+        nargs="*",
+        default=None,
+        help="Only generate tasks whose selected_database is one of these",
+    )
+    parser.add_argument(
         "--list",
         action="store_true",
         dest="list_tasks",
@@ -211,6 +241,10 @@ def main() -> None:
         exclude_kb=args.exclude_kb,
         exclude_column_meanings=args.exclude_column_meanings,
         exclude_schema=args.exclude_schema,
+        column_comment=args.column_comment,
+        isolate_agent=args.isolate_agent,
+        auto_ontology=args.auto_ontology,
+        ao_instances_dir=args.ao_instances_dir,
     )
 
     all_source_ids = adapter.get_all_source_ids()
@@ -226,6 +260,14 @@ def main() -> None:
         selected_ids = explicit_ids
     else:
         selected_ids = all_source_ids
+
+    if args.databases:
+        wanted = set(args.databases)
+        selected_ids = [
+            source_id
+            for source_id in selected_ids
+            if adapter.source_index.get(source_id, {}).get("selected_database") in wanted
+        ]
 
     if args.limit is not None:
         selected_ids = selected_ids[: max(0, args.limit)]
